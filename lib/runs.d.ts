@@ -27,6 +27,8 @@ export interface SessionEventLike {
     /** 原始事件时间戳（归约用显式 now，不依赖此字段）。 */
     readonly time?: unknown;
     readonly data: unknown;
+    /** 表外事件标记：true=未知类型也可安全忽略（插件记录即此类），消费方据此识别 plugin 记录。 */
+    readonly ignorable?: boolean;
 }
 /** 从 workflow 工具参数里提取故事线名。只认 meta.name/phase 标题约定里的《名字》——
  * 启程消息的环提示等文本也含《…》字样，裸抓第一个会把轨迹挂到错的故事线上。 */

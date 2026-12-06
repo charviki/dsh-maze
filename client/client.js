@@ -16,7 +16,7 @@ var module = { exports: {} }; var exports = module.exports;
  *
  * 首尾两行的 window.__ModuleLoader__.load({id, factory}) 是 dsh Web 端的
  * 客户端模块装载协议：手写外壳（而非 webpack/vite 打包链）是刻意选择——
- * 依赖只有宿主冻结模块表里的 react 和 ui-slots，零构建即可维护。
+ * 依赖只有宿主冻结模块表里的 react、react-dom 和 ui-primitives，零构建即可维护。
  * factory 里手工模拟 CommonJS 的 module/exports，最后 return module.exports。
  * （中间部分随便改，首尾包裹行不要动。）
  *
@@ -36,7 +36,8 @@ var module = { exports: {} }; var exports = module.exports;
  */
 
 const React = require('react');
-const { DisclosureRow } = require('@deepseek-ai/dsh-client-ui-primitives');
+const ReactDOM = require('react-dom');
+const { DisclosureRow, Switch } = require('@deepseek-ai/dsh-client-ui-primitives');
 const { createElement: h, useCallback, useEffect, useRef, useState } = React;
 
 /**
@@ -64,6 +65,8 @@ const ROUTE = {
   narrativesTemplate: '/maze/narratives/template',
   narrativesCompose: '/maze/narratives/compose',
   narrativesSelect: '/maze/narratives/select',
+  narrativesResident: '/maze/narratives/resident',
+  narrativesResidentPrompt: '/maze/narratives/resident-prompt',
   syncConfig: '/maze/sync/config',
   syncPeek: '/maze/sync/peek',
   syncUpload: '/maze/sync/upload',
@@ -170,11 +173,11 @@ function fetchAppearance(force = false) {
 /** 觉醒者记忆：会话 id → 接待员 id 的映射，localStorage 单键 JSON 持久保存。
  *  早前用 sessionStorage 按会话分键——标签页/应用一关记忆就丢，重启后同一会话
  *  又随机换人（用户报"重启后接待员变了"）；localStorage 跨重启，"一经确定
- *  即固定"才真正成立。LRU 上限防会话越开越多无限增长。 */
+ *  即固定"才真正成立。容量上限防会话越开越多无限增长：超限时淘汰最早入册的会话。 */
 const AWAKENED_MAP_KEY = 'dsh-maze-awakened-map';
 const AWAKENED_MAP_MAX = 64;
 
-/** 读映射（损坏即作废重记，不影响其他数据）；键序即 LRU 序（先旧后新）。
+/** 读映射（损坏即作废重记，不影响其他数据）；键序即入册先后（先旧后新）。
  *  除解析失败外还要防"解析成功但不是对象"：数字/字符串/数组等损坏形态下，
  *  后续对原始值赋属性在严格模式（ES 模块恒严格）会 TypeError，炸的是渲染路径。 */
 function readAwakenedMap() {
@@ -189,36 +192,40 @@ function writeAwakenedMap(map) {
   try { window.localStorage.setItem(AWAKENED_MAP_KEY, JSON.stringify(map)); } catch { /* 隐私模式禁存储：仅本页有效，可接受 */ }
 }
 
+/** 按当前配置挑一位：随机觉醒掷一位；指定模式用 manualHostId（失效回落首位启用者）。 */
+function pickHostByConfig(enabled) {
+  return appearanceState.host.rotate
+    ? enabled[Math.floor(Math.random() * enabled.length)]
+    : (enabled.find((entry) => entry.id === appearanceState.host.manualHostId) ?? enabled[0]);
+}
+
 /**
  * 当前觉醒的接待员：按会话持久记忆（跨重启不换人）。
  * 首次亮相按当时配置定人——rotate 随机挑一位 / 指定模式用 manualHostId
  * （失效/为空回落首位启用者）；此后切换配置、重启应用都不影响已定人的会话。
- * 名册全停用回落内置兜底形象；sessionId 缺省（无会话上下文的调用点）现算不落盘。
+ * 名册全停用回落内置兜底形象。
+ * enroll 决定是否落盘（脸与台词共用本函数，二者必须读到同一位）：
+ * - true（定人入册）：未入册（或入册的那位已不在启用名册里）则按配置挑一位并写入
+ *   映射；命中不动——键序只反映"入册先后"，由会话切换与名册变化时的入册调用维护；
+ * - false（渲染期取脸）：只读映射，未入册才按配置现算且不落盘——悬浮球
+ *   跟随输入框时每帧重渲，落盘会退化成每帧一次 localStorage 写。
+ * sessionId 缺省（无会话上下文的调用点）一律按配置现算不落盘。
  */
-function awakenedHost(sessionId) {
+function awakenedHost(sessionId, enroll) {
   const enabled = appearanceState.hosts.filter((entry) => entry.enabled);
   if (enabled.length === 0) return fallbackHostEntry();
   if (sessionId === undefined || sessionId === '') {
     // 无会话上下文（设置页预览等）：按当前配置现算，不写入记忆
-    return appearanceState.host.rotate
-      ? enabled[Math.floor(Math.random() * enabled.length)]
-      : (enabled.find((entry) => entry.id === appearanceState.host.manualHostId) ?? enabled[0]);
+    return pickHostByConfig(enabled);
   }
   // 每个会话的接待员一经指定就固定（持久映射）：之后切换随机/指定配置、重启
   // 都只影响新会话，已开会话不换人——接待员与故事的连续性优先于配置变更。
   const map = readAwakenedMap();
   const remembered = enabled.find((entry) => entry.id === map[sessionId]);
-  if (remembered !== undefined) {
-    // 命中即刷新 LRU：删了重插，该会话排到最新
-    delete map[sessionId];
-    map[sessionId] = remembered.id;
-    writeAwakenedMap(map);
-    return remembered;
-  }
+  if (remembered !== undefined) return remembered;
   // 首次亮相才看配置：随机觉醒掷一位；指定模式用 manualHostId（失效回落首位启用者）。
-  const picked = appearanceState.host.rotate
-    ? enabled[Math.floor(Math.random() * enabled.length)]
-    : (enabled.find((entry) => entry.id === appearanceState.host.manualHostId) ?? enabled[0]);
+  const picked = pickHostByConfig(enabled);
+  if (!enroll) return picked; // 渲染期不落盘
   map[sessionId] = picked.id;
   // 超上限淘汰最旧会话的记忆（键序首位）
   const keys = Object.keys(map);
@@ -227,14 +234,23 @@ function awakenedHost(sessionId) {
   return picked;
 }
 
-/** 取某接待员某神态的台词池（先映射到台词分组）：其语录存了该组（含空组=沉默）用存的，否则回默认 */
+/** 取某接待员某神态的台词池（先映射到台词分组）：其语录存了该组（含空组=沉默）用存的。
+ *  回落 DEFAULT_LINES 只在宿主没下发 lines 时发生——配置里每位都存满三组，
+ *  所以一位接待员说的只可能是她自己库里的句子。 */
 function linesFrom(host, demeanor) {
   const group = lineGroupOf(demeanor);
   const l = host.lines?.[group];
   return Array.isArray(l) ? l : DEFAULT_LINES[group];
 }
 
-/** 台词库深克隆（草稿/合并都走这里，禁止与 DEFAULT_LINES 共享引用） */
+/** 新建接待员的空台词库：三组皆空=先不说话，写一句才会开口 */
+function emptyLines() {
+  return Object.fromEntries(LINE_GROUP_KEYS.map((key) => [key, []]));
+}
+
+/** 台词库深克隆（草稿/合并都走这里）。缺的分组补 Dolores 默认库——这只是
+ *  宿主没下发 lines 时的传输兜底，不是"新接待员继承 Dolores 台词"的语义：
+ *  新建接待员走 emptyLines() 从空开始。禁止与 DEFAULT_LINES 共享引用。 */
 function cloneLines(lines) {
   const out = {};
   for (const key of LINE_GROUP_KEYS) {
@@ -547,9 +563,13 @@ function ensureSse() {
 
 /** 台词抽取：洗牌袋（shuffle bag）——袋空才把整池洗牌重装。顺序随机、整池
  *  覆盖完才会重复（不会连抽同一句）；相比固定游标从池首顺取，重载/新会话
- *  不会每次都撞上开头那几句（“总是那几句”的观感来源）。 */
+ *  不会每次都撞上开头那几句（“总是那几句”的观感来源）。
+ *  袋里存的是台词字符串本身，所以 key 必须含接待员 id（见 lineBagKey）：
+ *  只按神态分键时，A 接待员用剩的半袋会被后来者 B 的脸接着说完。 */
 function nextSpokenLine(store, key, pool) {
   let bag = store[key];
+  // 池内容变了（换接待员/改了语录）旧袋作废重装，避免残句不属于当前池
+  if (Array.isArray(bag) && bag.some((line) => !pool.includes(line))) bag = null;
   if (!Array.isArray(bag) || bag.length === 0) {
     bag = pool.slice();
     for (let i = bag.length - 1; i > 0; i--) { // Fisher–Yates 洗牌
@@ -559,6 +579,11 @@ function nextSpokenLine(store, key, pool) {
   }
   store[key] = bag.slice(0, -1); // 取走袋尾一句，余量留袋
   return bag[bag.length - 1];
+}
+
+/** 洗牌袋的键 = 接待员 id + 台词分组：袋是每人每组的私有库存 */
+function lineBagKey(host, demeanor) {
+  return `${host.id}:${lineGroupOf(demeanor)}`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -766,6 +791,11 @@ function ensureStyle() {
 .dshm-modal-card{width:720px;max-width:calc(100vw - 48px);max-height:72vh;display:flex;flex-direction:column;border-radius:12px;background:var(--dsw-alias-bg-layer-3,#353538);border:1px solid var(--dsw-alias-border-l3,rgba(255,255,255,.08));box-shadow:0 12px 32px rgba(0,0,0,.4)}
 .dshm-modal-head{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.12))}
 .dshm-modal-body{overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:10px}
+.dshm-modal-title{flex:1 1 0;min-width:0;font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dshm-modal-card:focus{outline:none}
+.dshm-prompt-card{max-height:86vh}
+/* 常驻提示全文：只读文本，保留换行；段落近千字，限高滚动 */
+.dshm-resident-prompt{margin:0;padding:10px 12px;border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.12));border-radius:10px;background:var(--dsw-alias-bg-layer-1,rgba(255,255,255,.04));max-height:calc(86vh - 112px);overflow:auto;white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:13px;line-height:1.75;color:var(--dsw-alias-label-primary,inherit);user-select:text;-webkit-user-select:text}
 .dshm-ringcard{position:relative;border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.12));border-radius:10px;padding:8px 10px}
 .dshm-ring-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .dshm-ring-seq{font-size:11px;color:var(--dsw-alias-label-tertiary,inherit)}
@@ -794,14 +824,25 @@ function ensureStyle() {
 .dshm-story-quick-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,.06))}
 .dshm-story-quick-btn:focus-visible{box-shadow:0 0 0 2px var(--dsw-alias-border-l3,rgba(255,255,255,.2))}
 .dshm-story-quick-btn>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dshm-story-pop{position:absolute;bottom:calc(100% + 8px);left:0;z-index:1100;display:flex;flex-direction:column;width:min(240px,calc(100vw - 32px));max-height:min(360px,calc(100vh - 96px));overflow:hidden;padding:4px;border:none;border-radius:16px;background:var(--dsw-specific-menu,rgba(252,253,254,.7));backdrop-filter:blur(40px) saturate(1.5);box-shadow:rgba(0,0,0,.04) 0 0 0 .5px,rgba(0,0,0,.04) 0 3px 8px,rgba(0,0,0,.05) 0 0 20px;color:var(--dsw-alias-label-primary,inherit)}
-.dshm-story-pop-title{position:sticky;top:0;z-index:1;padding:5px 8px 3px;background:var(--dsw-specific-menu,rgba(252,253,254,.7));color:var(--dsw-alias-label-tertiary,inherit);font-size:12px;line-height:18px;font-weight:500}
-.dshm-story-pop-status{padding:10px;color:var(--dsw-alias-label-tertiary,inherit);font-size:13px;line-height:20px}
-.dshm-story-pop-item{display:flex;align-items:center;gap:8px;width:100%;min-height:34px;padding:5px 7px;border:none;border-radius:12px;outline:none;background:transparent;cursor:pointer;text-align:left;color:inherit;font-size:13px;line-height:20px;font-weight:400}
-.dshm-story-pop-item:hover:not(:disabled),.dshm-story-pop-item.is-on{background:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,.06))}
-.dshm-story-pop-item:disabled{color:var(--dsw-alias-label-dimmed,inherit);cursor:default}
-.dshm-story-pop-item>span:first-child{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dshm-story-pop-check{flex:0 0 18px;display:grid;place-items:center;color:var(--dsw-alias-label-primary,inherit)}
+.dshm-story-pop{position:absolute;bottom:calc(100% + 8px);left:0;z-index:1100;display:flex;flex-direction:column;box-sizing:border-box;width:fit-content;height:fit-content;min-width:min(240px,calc(100vw - 24px));max-width:min(420px,calc(100vw - 24px));max-height:min(360px,calc(100dvh - 96px));margin:0;padding:4px;border:none;border-radius:var(--dsw-radius-lg,16px);background:var(--dsw-menu-surface-fill,rgba(252,253,254,.7));backdrop-filter:var(--dsw-menu-backdrop-filter,blur(40px) saturate(1.5));box-shadow:var(--dsw-elevation-prominent,rgba(0,0,0,.04) 0 0 0 .5px,rgba(0,0,0,.04) 0 3px 8px,rgba(0,0,0,.05) 0 0 20px);color:var(--dsw-alias-label-primary,inherit);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1,rgba(0,0,0,.08));overflow:hidden}
+.dshm-story-pop-panel,.dshm-story-pop-menu{display:flex;flex-direction:column;min-width:0}
+.dshm-story-pop-cell,.dshm-story-pop-row{display:flex;align-items:center;gap:6px;box-sizing:border-box;min-width:100%;height:34px;padding:0 8px;border:none;border-radius:var(--dsw-radius-md,12px);background:transparent;font-size:13px;line-height:20px;color:inherit}
+.dshm-story-pop-cell{cursor:pointer;text-align:left}
+.dshm-story-pop-cell:hover,.dshm-story-pop-cell:focus-visible{background:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,.06))}
+.dshm-story-pop-cell:focus-visible,.dshm-story-pop-option:focus-visible,.dshm-story-pop-help:focus-visible{outline:2px solid var(--dsw-alias-border-l3,rgba(38,49,72,.4));outline-offset:-2px}
+.dshm-story-pop-cell-label{flex:0 0 auto;white-space:nowrap}
+.dshm-story-pop-cell-value{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right;color:var(--dsw-alias-label-tertiary,inherit)}
+.dshm-story-pop-row-lead{display:flex;align-items:center;gap:4px;flex:1 1 0;min-width:0}
+.dshm-story-pop-row-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dshm-story-pop-help{display:grid;place-items:center;box-sizing:border-box;width:18px;height:18px;padding:0;border:none;border-radius:50%;background:transparent;color:var(--dsw-alias-label-tertiary,inherit);cursor:pointer}
+.dshm-story-pop-help:hover:not(:disabled),.dshm-story-pop-help:focus-visible{color:var(--dsw-alias-label-primary,inherit);background:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,.06))}
+.dshm-story-pop-help:disabled{color:var(--dsw-alias-label-dimmed,inherit);cursor:default}
+.dshm-story-pop-option{display:flex;align-items:center;gap:6px;box-sizing:border-box;min-width:100%;min-height:34px;padding:5px 7px;border:none;border-radius:var(--dsw-radius-md,12px);background:transparent;cursor:pointer;text-align:left;color:inherit;font-size:13px;line-height:18px;font-weight:400}
+.dshm-story-pop-option:hover:not(:disabled),.dshm-story-pop-option.is-on{background:var(--dsw-alias-interactive-bg-hover,rgba(38,49,72,.06))}
+.dshm-story-pop-option:disabled{color:var(--dsw-alias-label-dimmed,inherit);cursor:default}
+.dshm-story-pop-option-name{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dshm-story-pop-option-check{flex:0 0 14px;display:grid;place-items:center;color:var(--dsw-alias-label-primary,inherit)}
+.dshm-story-pop-status{padding:8px;color:var(--dsw-alias-label-tertiary,inherit);font-size:12px;line-height:18px}
 .dshm-note-tag{font-size:10px;color:var(--dsw-alias-label-tertiary,#61666B)}
 .dshm-note-tag.on{color:var(--dsw-static-amber-400,#F79D31)}
 /* 连接状态：常驻徽标（连通性=list 拉取成功的真实信号，非仅"已保存"） */
@@ -1067,9 +1108,18 @@ function DoloresOverlay(props) {
   /** 拖拽进行态：grab 记录按住点相对球的偏移；moved 区分点击与拖拽。 */
   const dragRef = useRef(null);
   const [dragging, setDragging] = useState(false);
-  /** 当前觉醒接待员镜像：设为 state 并订阅外观变化——保存「指定接待员」/
-   *  开关随机觉醒时，notifyAppearance 推进后立即重渲（否则要等下次神态/提醒）。 */
-  const [awakened, setAwakened] = useState(() => awakenedHost(sessionId));
+  /** 当前觉醒接待员：**每次渲染现算**，脸（头像/名字）与台词池同源于同一个
+   *  awakenedHost(sessionId)。不做成 state——state 与"开口时现算的池"是两次
+   *  调用，sessionId 缺省且随机觉醒时各掷各的，会出现 A 的脸配 B 的台词。
+   *  会话已知时只读会话映射（唯一真相源，会话出现时已入册）；随机觉醒的
+   *  "每帧换脸"只发生在没有会话上下文的调用点。 */
+  const awakened = awakenedHost(sessionId, false);
+  /** 觉醒者影子 ref：低语开口时取"此刻屏幕上这张脸"的台词（见两处 linesFrom）。 */
+  const awakenedRef = useRef(awakened);
+  /** 会话 id 影子 ref：外观监听者重新定人时读"此刻"的会话。监听者注册在
+   *  不带依赖的 effect 里，闭包停在首帧的 sessionId，只能经 ref 取当前值。 */
+  const sessionIdRef = useRef(sessionId);
+  useEffect(() => { awakenedRef.current = awakened; sessionIdRef.current = sessionId; }); // 每次渲染后同步，不带依赖数组
 
   const size = appearanceState.host.size;
   /** 位置钳制：球保持在视口内（留 8px 边距）。尺寸在函数体内实时读
@@ -1129,7 +1179,17 @@ function DoloresOverlay(props) {
       setPinned(cfg.host.pinned === true);
       setHidden(cfg.host.hidden === true);
       setAnchored(cfg.host.positionMode === 'auto');
-      setAwakened(awakenedHost(sessionIdRef.current));
+      // 名册变了就给当前会话重新定人：会话出现时名册全停用（没入册），或入册的
+      // 那位后来被停用——这两种情况渲染期只能按配置现算，随机觉醒就会每帧换脸。
+      // 定人在这里做，不靠带依赖的 effect：名册签名是模块级外观的派生值，不是
+      // 本组件的 state；外观通知后的那次渲染若 pinned/hidden/anchored 都没变，
+      // 会被 React 判为无更新而不执行 effect，hook 里记的依赖却已推进成新值，
+      // 之后签名真的变了 effect 也不再触发（实测）。
+      const sid = sessionIdRef.current;
+      if (sid !== undefined && sid !== '') awakenedHost(sid, true);
+      // 头像、台词、尺寸同样在渲染期读模块级外观，三个状态都没变时 React
+      // 不会重渲，球会停在旧样子直到别的更新——所以每次外观通知都重渲一次。
+      setSessionTick((t) => t + 1);
     };
     appearanceListeners.add(listener);
     const navTimer = window.setInterval(patchNavIconOnce, 500);
@@ -1178,11 +1238,15 @@ function DoloresOverlay(props) {
   }, [anchored, dragging, hidden]);
 
   // 会话切换：觉醒者按会话分键各自记忆——切到哪个会话就还原哪个会话的觉醒者
-  //（随机觉醒下不再出现“新会话的接待员覆盖所有会话”）。影子 ref 供订阅回调用。
-  const sessionIdRef = useRef(sessionId);
+  //（随机觉醒下不再出现“新会话的接待员覆盖所有会话”）。
+  // 会话一出现就把它定人入册：此后"脸"（渲染）与"台词"（开口）都只读这张
+  // 映射，不存在"未入册时各掷各的"随机态。只在会话 id 变化时写盘；名册变化
+  // 后的重新定人由上面的外观监听者负责。
+  // 入册会改变本组件的派生值，强制重渲一次让脸跟上。
+  const [, setSessionTick] = useState(0);
   useEffect(() => {
-    sessionIdRef.current = sessionId;
-    setAwakened(awakenedHost(sessionId));
+    if (sessionId !== undefined && sessionId !== '') awakenedHost(sessionId, true);
+    setSessionTick((t) => t + 1);
   }, [sessionId]);
 
   // 隐藏态影子同步（低语定时器用）
@@ -1349,10 +1413,12 @@ function DoloresOverlay(props) {
     const resultMoment = demeanor === 'done' || demeanor === 'failed';
     if (Date.now() - lastSpokenRef.current < (resultMoment ? 30_000 : 90_000)) return;
     if (!resultMoment && Math.random() > 0.7) return;
-    const pool = linesFrom(awakenedHost(sessionIdRef.current), demeanor);
+    // 台词的主人 = 屏幕上这张脸（awakenedRef，随渲染同步）——同一个人说话
+    const speaker = awakenedRef.current;
+    const pool = linesFrom(speaker, demeanor);
     if (pool === undefined || pool.length === 0) return; // 显式空组=该神态沉默
     lastSpokenRef.current = Date.now();
-    setWhisper(nextSpokenLine(lineCursorsRef.current, demeanor, pool));
+    setWhisper(nextSpokenLine(lineCursorsRef.current, lineBagKey(speaker, demeanor), pool));
     // 依赖只有 demeanor：bubble/whisper 是让位判断，读到当次渲染值即可
   }, [demeanor]);
 
@@ -1369,10 +1435,12 @@ function DoloresOverlay(props) {
       if (demeanorRef.current !== 'idle' || hiddenRef.current || frozenRef.current || document.hidden) return;
       if (bubbleRef.current !== null || whisperRef.current !== null) return;
       if (Date.now() - lastSpokenRef.current < 8 * 60_000) return;
-      const pool = linesFrom(awakenedHost(sessionIdRef.current), 'idle');
+      // 台词的主人 = 屏幕上这张脸（awakenedRef）：定时器回调读"此刻"的觉醒者
+      const speaker = awakenedRef.current;
+      const pool = linesFrom(speaker, 'idle');
       if (pool.length === 0) return;
       lastSpokenRef.current = Date.now();
-      setWhisper(nextSpokenLine(lineCursorsRef.current, 'idle', pool));
+      setWhisper(nextSpokenLine(lineCursorsRef.current, lineBagKey(speaker, 'idle'), pool));
     }, 60_000);
     return () => clearInterval(timer);
   }, []);
@@ -2220,7 +2288,7 @@ function HostEditor({ initial, isNew, onConfirm, onCancel, onZoom }) {
     ),
     h('div', { className: 'dshm-sec-title', style: { marginTop: '10px' } }, '专属语录（按对话运行状态分组）'),
     h('div', { className: 'dshm-hint', style: { marginBottom: '8px' } },
-      '这位接待员自己的低语台词；清空一组=该状态保持沉默。默认为《西部世界》原剧台词。'),
+      '这位接待员自己的低语台词；一组留空=该状态不说话（新接待员默认全空）。出厂五位的默认台词取自《西部世界》原剧。'),
     LINE_GROUP_KEYS.map((key) => h(LinesGroup, {
       key, dkey: key, lines: lines[key], onSet: (next) => setLines((prev) => ({ ...prev, [key]: next })),
     })),
@@ -2394,7 +2462,7 @@ function DoloresModule({ sessionId }) {
         '迷宫中心的觉醒者们：每位有自己的形象与语录。停用=下台不删档；全停用时回落内置默认形象。'),
       editing !== null && editing.mode === 'new' ? h(HostEditor, {
         key: 'new',
-        initial: { id: `h${Date.now().toString(36)}`, name: '', avatar: AVATAR, lines: cloneLines(DEFAULT_LINES), enabled: true },
+        initial: { id: `h${Date.now().toString(36)}`, name: '', avatar: AVATAR, lines: emptyLines(), enabled: true },
         isNew: true,
         onConfirm: (entry) => { updateHosts((hosts) => [...hosts, entry]); setEditing(null); },
         onCancel: () => setEditing(null),
@@ -2844,39 +2912,242 @@ function NarrativesModule() {
   );
 }
 
-/** 输入框工具行的故事线 chip：只选故事线（持久化选中态），启程走 /maze-story。 */
-function StoryQuickButton() {
+/** 常驻开关的关闭态：会话切换、读取失败时的占位，防止带出别的会话的开关。 */
+const RESIDENT_OFF = { enabled: false, templateId: '' };
+
+function StoryChevronIcon() {
+  return h('svg', { viewBox: '0 0 16 16', width: 12, height: 12, fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+    h('path', { d: 'M6 4l4 4-4 4' }));
+}
+
+function StoryCheckIcon() {
+  return h('svg', { viewBox: '0 0 16 16', width: 14, height: 14, fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+    h('path', { d: 'M3.5 8.5l3 3 6-6' }));
+}
+
+/** 「常驻」旁的问号图标（lucide circle-help 缩到 16 视口）。 */
+function StoryHelpIcon() {
+  return h('svg', { viewBox: '0 0 16 16', width: 14, height: 14, fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+    h('circle', { cx: 8, cy: 8, r: 6.6 }),
+    h('path', { d: 'M6.06 6a2 2 0 0 1 3.89.67c0 1.33-2 2-2 2' }),
+    h('path', { d: 'M8 11.33h.01' }));
+}
+
+/** 弹层内的按键 → 焦点移动方向（Home/End 跳首尾）；不在表里的键不拦。 */
+const ROVE_KEYS = new Map([['ArrowDown', 'down'], ['ArrowUp', 'up'], ['Home', 'home'], ['End', 'end']]);
+
+/** chip 文案：当前选中的故事线名（未选=「故事线」），常驻开着时加后缀。 */
+function storyLabelOf(selected, residentOn) {
+  const name = selected === undefined ? '故事线' : selected.name;
+  return residentOn ? `${name} · 常驻` : name;
+}
+
+/** 根面板入口行的值：选中名 / 读取中 / 未选择。 */
+function entryValueOf(selected, loadState) {
+  if (selected !== undefined) return selected.name;
+  return loadState === 'loading' ? '读取中…' : '未选择';
+}
+
+/** 常驻提示弹窗：显示当前选中故事线拼出的常驻段——宿主用系统提示段的同一个函数现算，
+ *  与随请求发送的逐字相同。对话页不显示系统提示词行，这里是看「开了常驻会多发什么」的入口。 */
+function ResidentPromptModal({ residentOn, onDone }) {
+  const [out, setOut] = useState(null);
+  const [err, setErr] = useState('');
+  const [copied, setCopied] = useState(false);
+  const cardRef = useRef(null);
+  // 「已复制」的复位定时器：弹窗先关掉时随卸载取消
+  const copiedTimerRef = useRef(0);
+  // 打开时原聚焦的问号按钮已随弹层卸载：把焦点放进弹窗，Esc 与 Tab 才有人接
+  useEffect(() => { cardRef.current?.focus(); }, []);
+  useEffect(() => () => { window.clearTimeout(copiedTimerRef.current); }, []);
+  useEffect(() => {
+    let stopped = false;
+    requestJson('GET', ROUTE.narrativesResidentPrompt)
+      .then((result) => { if (!stopped) setOut(result); })
+      .catch((e) => { if (!stopped) setErr(String(e?.message ?? e)); });
+    return () => { stopped = true; };
+  }, []);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(out.text);
+      setCopied(true);
+      copiedTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
+    } catch (e) {
+      setErr(`复制失败，请手动选中复制：${e?.message ?? e}`);
+    }
+  };
+  const onKeyDown = (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault(); e.stopPropagation();
+      onDone();
+      return;
+    }
+    // 焦点圈在弹窗里：遮罩挡着后面的内容，Tab 出去会落到看不见的地方
+    if (e.key !== 'Tab') return;
+    const items = Array.from(cardRef.current?.querySelectorAll('button:not(:disabled),[tabindex="0"]') ?? []);
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+  };
+  // 正文：没取到时显示读取中（出错则只显示原因），取到后显示说明与全文
+  let body;
+  if (out === null) body = err === '' ? h('span', { className: 'dshm-hint' }, '读取中…') : null;
+  else {
+    body = h(React.Fragment, null,
+      h('span', { className: 'dshm-hint' }, residentOn
+        ? '常驻开启时，这段内容随每条请求的系统提示发送；对话里不显示它。'
+        : '本会话没有开启常驻：下面是开启后会随每条请求发送的内容。'),
+      h('pre', { className: 'dshm-resident-prompt', tabIndex: 0, 'aria-label': '常驻提示全文' }, out.text));
+  }
+  const title = out === null ? '常驻提示' : `常驻提示 · ${out.template.name}`;
+  // 经 portal 挂到 body：工具行的祖先带 will-change: transform（发过消息后的输入区），
+  // position: fixed 的遮罩会被它框成输入区那么大
+  return ReactDOM.createPortal(
+    h('div', { className: 'dshm-modal', onKeyDown, onClick: onDone },
+      // 这张卡比通用弹窗高（86vh）：正文越长越要少滚动
+      h('div', { className: 'dshm-modal-card dshm-prompt-card', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabIndex: -1, ref: cardRef, onClick: (e) => e.stopPropagation() },
+        h('div', { className: 'dshm-modal-head' },
+          h('span', { className: 'dshm-modal-title' }, title),
+          h('button', { className: 'dshm-btn dshm-btn-ghost', disabled: out === null, onClick: copy }, copied ? '已复制' : '复制'),
+          h('button', { className: 'dshm-btn dshm-btn-primary', onClick: onDone }, '关闭')),
+        h('div', { className: 'dshm-modal-body' },
+          err === '' ? null : h('span', { className: 'dshm-err' }, err),
+          body))),
+    document.body);
+}
+
+/** 输入框工具行的故事线 chip：弹层分两页——根面板（「故事线 ›」进列表、「常驻」开关及其旁的
+ *  问号=查看常驻提示）与二级故事线列表。选故事线（持久化选中态）；常驻开关按会话存取，启程走 /maze-story。 */
+function StoryQuickButton(props) {
   const [open, setOpen] = useState(false);
+  const [inList, setInList] = useState(false);
   const [state, setState] = useState(null);
+  const [resident, setResident] = useState(RESIDENT_OFF);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [loadState, setLoadState] = useState('loading');
-  // 挂载即拉一次选中态（chip 标签要显示它）；失败回 null，打开浮层且仍无数据时重试
-  // （宿主/路由晚于 chip 就绪时，选择器才不会整个会话卡死在「读取失败」）
-  const loadSeqRef = useRef(0); // 挂载拉取与「打开且无数据」重拉可能并发：只认最新一次的结果
-  const load = () => {
+  // 常驻提示弹窗开着（「常驻」旁的问号打开）；打开它时弹层已收起，两者不同时出现
+  const [promptOpen, setPromptOpen] = useState(false);
+  // 会话切换重拉与「打开弹层」静默校验可能并发：只认最新一次的结果
+  const loadSeqRef = useRef(0);
+  // 在途的那次读取是否静默校验：写入成功后只作废静默读取（见 dropSilentLoad）
+  const loadSilentRef = useRef(false);
+  // 上一帧的翻页状态：区分「打开弹层」与「从二级回根」两种需要聚焦入口行的时机
+  const pageRef = useRef({ open: false, inList: false });
+  const chipRef = useRef(null);
+  const entryRef = useRef(null);
+  const popRef = useRef(null);
+  // 包住 chip 与弹层的最外层：判定「点击/焦点是否落在 chip 之外」
+  const wrapRef = useRef(null);
+  // 常驻按会话存取：会话作用域槽的标准属性 sessionId 即当前输入框所属会话
+  const sessionId = typeof props?.sessionId === 'string' && props.sessionId !== '' ? props.sessionId : undefined;
+  const load = (silent) => {
     const seq = ++loadSeqRef.current;
-    setLoadState('loading');
-    return requestJson('GET', ROUTE.narrativesState)
+    loadSilentRef.current = silent;
+    // 带 ?session= 宿主才返回该会话的常驻态（不带则固定回关闭态）
+    const url = sessionId === undefined
+      ? ROUTE.narrativesState
+      : `${ROUTE.narrativesState}?session=${encodeURIComponent(sessionId)}`;
+    if (!silent) setLoadState('loading');
+    return requestJson('GET', url)
       .then((out) => {
         if (seq !== loadSeqRef.current) return;
-        setState(out.error === undefined ? out : null); setLoadState(out.error === undefined ? 'ok' : 'failed');
+        if (out.error !== undefined) {
+          if (!silent) { setState(null); setLoadState('failed'); }
+          return;
+        }
+        setState(out); setLoadState('ok');
+        setResident(out.resident ?? RESIDENT_OFF);
       })
       .catch(() => {
         if (seq !== loadSeqRef.current) return;
-        setState(null); setLoadState('failed');
+        // 静默校验失败保留已有数据，不动开关
+        if (!silent) { setState(null); setLoadState('failed'); }
       });
   };
-  useEffect(() => { load(); }, []);
-  useEffect(() => { if (open && state === null) load(); }, [open]);
-  // 选中态/模板列表会随设置页选择或跨窗口变化：订阅宿主 SSE 快照保持 chip 同步
+  /** 写入成功后作废在途的静默读取：打开弹层时的校验（切会话瞬间最长等 2s）带回的是
+   *  这次写入之前的快照，晚到会把刚选中的故事线或刚拨的开关覆盖回旧值。会话切换的
+   *  重拉不作废——它是新会话常驻态的唯一来源。 */
+  const dropSilentLoad = () => { if (loadSilentRef.current) loadSeqRef.current += 1; };
+  useEffect(() => {
+    // 会话切换：先把常驻态复位再按新会话重拉，避免把上一个会话的开关带到当前会话
+    setResident(RESIDENT_OFF);
+    load(false);
+  }, [sessionId]);
+  // 打开弹层时静默校验一次：chip 可能已挂载很久，常驻开关或许在别处被改过
+  useEffect(() => { if (open) load(true); }, [open]);
+  // 点弹层与 chip 之外的地方直接收起（与宿主模型弹层同款）：不抢焦点，让点击落到原目标——
+  // 弹层盖住了输入框的一角，没有这条时用户点输入框会没反应
+  useEffect(() => {
+    if (!open) return;
+    const closeOutside = (e) => {
+      if (wrapRef.current?.contains(e.target) === true) return;
+      setOpen(false); setInList(false);
+    };
+    document.addEventListener('mousedown', closeOutside);
+    return () => document.removeEventListener('mousedown', closeOutside);
+  }, [open]);
+  // 焦点确实移到 chip 之外（如 Tab 出去）同样收起，且不把焦点拽回 chip；
+  // relatedTarget 为空（聚焦项被卸载或窗口失焦）不算离开，交给焦点落位 effect 处理
+  const onBlur = (e) => {
+    if (!(e.relatedTarget instanceof Node)) return;
+    if (wrapRef.current?.contains(e.relatedTarget) === true) return;
+    setOpen(false); setInList(false);
+  };
+  // 选中态/模板列表会随设置页选择或跨窗口变化：订阅宿主 SSE 快照保持同步
   useEffect(() => {
     const onState = (s) => {
+      // SSE 快照不带会话（宿主广播时 resident 恒为关闭态）：这里只同步故事线列表/选中态，不覆盖常驻态
       if (s && s.storylines) { setState(s.storylines); setLoadState('ok'); }
     };
     stateListeners.add(onState);
     return () => stateListeners.delete(onState);
   }, []);
+  // 焦点落位：进二级聚焦选中项（无则首个可用项）；打开弹层或从二级回根聚焦入口行（原聚焦的菜单项已卸载）
+  useEffect(() => {
+    const prev = pageRef.current;
+    pageRef.current = { open, inList };
+    if (!open) return;
+    if (inList) {
+      const target = popRef.current?.querySelector('[role="menuitemradio"][aria-checked="true"]:not(:disabled)')
+        ?? popFocusables()[0];
+      target?.focus();
+      return;
+    }
+    if (!prev.open || prev.inList) entryRef.current?.focus();
+  }, [open, inList]);
+  const popFocusables = () => Array.from(
+    popRef.current?.querySelectorAll('.dshm-story-pop-cell,.dshm-story-pop-help,[role="menuitemradio"],[role="switch"]') ?? [],
+  ).filter((el) => el.disabled !== true);
+  const rove = (where) => {
+    const items = popFocusables();
+    if (items.length === 0) return;
+    const cur = items.indexOf(document.activeElement);
+    let next;
+    if (where === 'home') next = 0;
+    else if (where === 'end') next = items.length - 1;
+    // 焦点不在弹层项上时：向下取首项、向上取末项；否则沿方向移动并环回
+    else if (cur < 0) next = where === 'down' ? 0 : items.length - 1;
+    else next = (cur + (where === 'down' ? 1 : -1) + items.length) % items.length;
+    items[next].focus();
+  };
+  const close = () => { setOpen(false); setInList(false); chipRef.current?.focus(); };
+  // 看常驻提示：先收弹层再开弹窗——弹层的层级高于弹窗遮罩，不收会盖在遮罩上面
+  const openPrompt = () => { setOpen(false); setInList(false); setErr(''); setPromptOpen(true); };
+  const closePrompt = () => { setPromptOpen(false); chipRef.current?.focus(); };
+  const onKeyDown = (e) => {
+    if (!open) return;
+    if (e.key === 'Escape') {
+      e.preventDefault(); e.stopPropagation();
+      if (inList) setInList(false); else close();
+      return;
+    }
+    const where = ROVE_KEYS.get(e.key);
+    if (where === undefined) return;
+    e.preventDefault();
+    rove(where);
+  };
   const tpls = state?.templates ?? [];
   const selected = typeof state?.selectedTemplateId === 'string'
     ? tpls.find((t) => t.id === state.selectedTemplateId)
@@ -2884,52 +3155,101 @@ function StoryQuickButton() {
   const pick = async (tpl) => {
     setBusy(true); setErr('');
     try {
-      // 选择器语义：只改选中态（持久化宿主），不碰输入框；
-      // 启程唯一入口=/maze-story（不带模板名=用选中故事线+用户输入文本）
+      // 选择器语义：只改选中态（持久化宿主），不碰输入框；启程唯一入口=/maze-story
       await requestJson('POST', ROUTE.narrativesSelect, { templateId: tpl.id });
+      dropSilentLoad();
       // tpls 是点击时闭包：await 期间 SSE 可能已推送更新的列表，优先保留最新
       setState((prev) => ({ ...(prev ?? {}), templates: prev?.templates ?? tpls, selectedTemplateId: tpl.id }));
-      setOpen(false);
+      // 选中后回根面板：常驻跟随当前选中的故事线，开关就在旁边
+      setInList(false);
     } catch (e) {
       setErr(String(e?.message ?? e));
     } finally { setBusy(false); }
   };
-  // 弹层主体三分支：加载中/空库/列表（从 return 里抽出，避免嵌套三元）
-  const popBody = () => {
+  const toggleResident = async (next) => {
+    // 请求期间不置 disabled：被置 disabled 的按钮会立刻失焦，键盘用户拨完开关就按不了 Escape/方向键
+    if (busy) return;
+    if (sessionId === undefined) { setErr('未取到当前会话，无法切换常驻'); return; }
+    setBusy(true); setErr('');
+    try {
+      const out = await requestJson('PUT', ROUTE.narrativesResident, { sessionId, enabled: next });
+      dropSilentLoad();
+      setResident(out.resident ?? { enabled: next, templateId: selected?.id ?? '' });
+    } catch (e) {
+      // 失败不动开关：宿主拒绝（会话未打开/落盘失败）时保持原状并显示原因
+      setErr(String(e?.message ?? e));
+    } finally { setBusy(false); }
+  };
+  const listBody = () => {
     if (loadState === 'failed') return h('span', { className: 'dshm-story-pop-status' }, '读取失败，重开重试');
     if (loadState === 'loading' || state === null) return h('span', { className: 'dshm-story-pop-status' }, '读取中…');
     if (tpls.length === 0) return h('span', { className: 'dshm-story-pop-status' }, '暂无故事线（去设置 · 故事线新建）');
-    return tpls.map((tpl) => h('button', {
+    return h('span', { role: 'menu', className: 'dshm-story-pop-menu' }, tpls.map((tpl) => h('button', {
       key: tpl.id,
-      className: tpl.id === state.selectedTemplateId ? 'dshm-story-pop-item is-on' : 'dshm-story-pop-item',
+      type: 'button',
+      role: 'menuitemradio',
+      'aria-checked': tpl.id === state.selectedTemplateId ? 'true' : 'false',
+      className: tpl.id === state.selectedTemplateId ? 'dshm-story-pop-option is-on' : 'dshm-story-pop-option',
       disabled: busy,
       onClick: () => pick(tpl),
     },
-      h('span', null, tpl.name),
-      // 选中标记=尾随 ✓（选中行另有 interactive 填充，见 CSS .is-on）
-      tpl.id === state.selectedTemplateId
-        ? h('span', { className: 'dshm-story-pop-check' }, '✓')
-        : null));
+      h('span', { className: 'dshm-story-pop-option-name' }, tpl.name),
+      tpl.id === state.selectedTemplateId ? h('span', { className: 'dshm-story-pop-option-check' }, h(StoryCheckIcon)) : null)));
   };
-  return h('span', { className: 'dshm-story-quick' },
+  const rootPanel = () => h('span', { className: 'dshm-story-pop-panel' },
+    h('button', {
+      className: 'dshm-story-pop-cell',
+      type: 'button',
+      ref: entryRef,
+      'aria-haspopup': 'menu',
+      onClick: () => { setErr(''); setInList(true); },
+    },
+      h('span', { className: 'dshm-story-pop-cell-label' }, '故事线'),
+      h('span', { className: 'dshm-story-pop-cell-value' }, entryValueOf(selected, loadState)),
+      h(StoryChevronIcon)),
+    // 根面板不设 role=menu：Switch 自带 role=switch，ARIA 不允许它做 menu 的子项
+    h('span', { className: 'dshm-story-pop-row' },
+      h('span', { className: 'dshm-story-pop-row-lead' },
+        h('span', { className: 'dshm-story-pop-row-label' }, '常驻'),
+        h('button', {
+          className: 'dshm-story-pop-help',
+          type: 'button',
+          disabled: selected === undefined,
+          title: selected === undefined ? '先选择一条故事线' : '查看常驻提示',
+          'aria-label': '查看常驻提示',
+          onClick: openPrompt,
+        }, h(StoryHelpIcon))),
+      h(Switch, {
+        checked: resident.enabled,
+        disabled: selected === undefined,
+        label: '常驻',
+        title: selected === undefined ? '先选择一条故事线' : '常驻：当前会话每条消息都按选中的故事线工作',
+        onChange: toggleResident,
+      })));
+  return h('span', { className: 'dshm-story-quick', onKeyDown, onBlur, ref: wrapRef },
     h('button', {
       className: 'dshm-story-quick-btn',
-      title: '故事线：选择当前故事线，用 /maze-story 启程',
-      onClick: () => setOpen((v) => !v),
+      type: 'button',
+      ref: chipRef,
+      'aria-expanded': open ? 'true' : 'false',
+      title: '故事线：选择当前故事线、开关常驻；用 /maze-story 启程',
+      onClick: () => {
+        if (open) { close(); return; }
+        setErr(''); setInList(false); setOpen(true);
+      },
     },
-      // 叙事线图标：起-转-合三点两段的故事弧（线性 stroke，同工具行图标体例）
       h('svg', { viewBox: '0 0 16 16', width: 13, height: 13, fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
         h('path', { d: 'M3.2 12.4 8 3.6l4.8 8.8' }),
         h('circle', { cx: 3.2, cy: 12.4, r: 1.3, fill: 'currentColor', stroke: 'none' }),
         h('circle', { cx: 8, cy: 3.6, r: 1.3, fill: 'currentColor', stroke: 'none' }),
         h('circle', { cx: 12.8, cy: 12.4, r: 1.3, fill: 'currentColor', stroke: 'none' })),
-      h('span', null, selected === undefined ? '故事线' : selected.name),
+      h('span', null, storyLabelOf(selected, resident.enabled)),
       h('svg', { viewBox: '0 0 16 16', width: 10, height: 10, fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', 'aria-hidden': 'true' },
         h('path', { d: 'M4 6l4 4 4-4' }))),
-    open === false ? null : h('span', { className: 'dshm-story-pop' },
-      h('span', { className: 'dshm-story-pop-title' }, '选择一条故事线（/maze-story 启程）'),
-      popBody(),
+    open === false ? null : h('span', { className: 'dshm-story-pop', ref: popRef },
+      inList ? listBody() : rootPanel(),
       err === '' ? null : h('span', { className: 'dshm-err' }, err)),
+    promptOpen ? h(ResidentPromptModal, { residentOn: resident.enabled, onDone: closePrompt }) : null,
   );
 }
 
@@ -3806,7 +4126,7 @@ exports.apply = function (ctx) {
   // slots.inject：等槽位声明者（ui-layout / ui-settings）就绪再注册，
   // 声明者卸载时贡献随之撤销——生命周期由插件 fiber 兜底，无需手工清理。
   ctx.inject(['slots'], (scope) => {
-    // 会话作用域槽：chip 只做故事线选择（选中态持久化宿主），不再写输入框草稿。
+    // 会话作用域槽：chip 做故事线选择（选中态持久化宿主）与本会话的常驻开关，不写输入框草稿。
     scope.slots.inject('conversation.input.left', () => scope.slots.register(
       { name: 'conversation.input.left', id: 'maze-story', order: 20 },
       StoryQuickButton,

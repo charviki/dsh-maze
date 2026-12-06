@@ -24,6 +24,7 @@
       "@deepseek-ai/dsh-commands": ["../packages/interaction/commands/lib/types/index.d.ts"],
       "@deepseek-ai/dsh-agent": ["../packages/core/agent/lib/types/index.d.ts"],
       "@deepseek-ai/dsh-session": ["../packages/core/session/lib/types/index.d.ts"],
+      "@deepseek-ai/dsh-system-prompt": ["../packages/core/system-prompt/lib/types/index.d.ts"],
       "@deepseek-ai/schemastery": ["../vendor/schemastery/lib/types/index.d.ts"]
     }
   },
